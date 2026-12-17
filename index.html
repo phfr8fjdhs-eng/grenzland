@@ -1145,6 +1145,9 @@ G.qLen = function (N) { let s = 1; while (s < N && s < (1 << 21)) s <<= 1; retur
 G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
 
   // 1234 -> "1.23K", 123456 -> "123K", 2500000 -> "2.50M"
+  // Plan 5 (doku/plan-5-leistung.md): the «Langes Spiel» with the switch opts.zellen reckons in cells
+  // of CELL x CELL tiles. Only this constant, nowhere a fixed 4 (a larger map may take 8).
+  G.CELL = 4;
   G.fmt = function (n) {
     n = Math.floor(n);
     const a = Math.abs(n);
@@ -1638,6 +1641,120 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
       S: G.within(Math.sqrt(N / 2e6), 0.4, 1),
       id: def.id, name: def.name, nations: G.earthNations(def), credit: def.credit || '', isle: isle
     }, G.rowLats(H, { proj: 'pat', lat: def.lat || [-57.5, 79.5] }));
+  };
+  // ---------- plan 5, step 1.1: the cell layer (doku/plan-5-leistung.md) ----------
+  // With the switch opts.zellen the «Langes Spiel» reckons in cells of G.CELL x G.CELL tiles. Each
+  // cell knows, made once per map (deterministic, no Math.random):
+  //   cLand  (Uint8)       its land tiles (0 .. CELL²)
+  //   cSpd   (Uint8 x 4)   how fast it is crossed northward, eastward, southward, westward (index
+  //                        c * 4 + d, d = 0 N, 1 E, 2 S, 3 W): 128 is open lowland, 64 twice as slow,
+  //                        0 no way by land. The cheapest way through the real tiles of the cell and
+  //                        the next one in that direction, so a pass one tile wide makes a mountain
+  //                        cell fast along it and leaves it slow across.
+  //   cDef   (Uint8)       defence by the highest ground in it, x 64 (64 = open lowland), at most
+  //                        G.LANG.cellDefMax
+  //   cRiv   (Uint8, bits 1 << d)  a river on the edge toward the neighbour in direction d: there is
+  //                        no way from this cell into that one without crossing river tiles in the
+  //                        half of each cell next to their shared edge. A river
+  //                        costs when it is crossed (G.LANG.cellRiver), not along it, so the river
+  //                        tiles count as plain ground in cSpd.
+  //   cCover (Uint8)       the cover most of its land has (for the picture and the bots)
+  // The grid: map.cW x map.cH cells (not game.CW: that is the posture's grid of 16 x 16 tiles).
+  // Ground per tile as tickAttack weighs it against a realm: height steps x G.groundSpeed (time) and
+  // x G.groundLoss (defence), the river factor left out.
+  G.cellLayer = function (map) {
+    if (map.cLand) return map;
+    const C = G.CELL, W = map.W, H = map.H, cW = Math.ceil(W / C), cH = Math.ceil(H / C), n = cW * cH;
+    const land = map.land, mg = map.mag, ft = map.feat, cov = map.cover;
+    const cLand = new Uint8Array(n), cSpd = new Uint8Array(n * 4), cDef = new Uint8Array(n), cRiv = new Uint8Array(n), cCover = new Uint8Array(n);
+    const L = (G.LANG && G.LANG.cellDefMax) || 4;
+    // the time and defence factor of a tile from a table: height step (3) x cover (8), as G.groundSpeed
+    // and G.groundLoss (called once per kind, not per tile)
+    const HS = [1, 1.2121, 1.5152], HL = [1, 1.25, 1.5], TF = new Float64Array(24), TL = new Float64Array(24);
+    const probe = { cover: cov ? new Uint8Array(1) : null };
+    for (let k = 0; k < 24; k++) {
+      if (probe.cover) probe.cover[0] = k & 7;
+      TF[k] = HS[k >> 3] * G.groundSpeed(probe, 0); TL[k] = HL[k >> 3] * G.groundLoss(probe, 0);
+    }
+    const kindOf = function (t) { const m = mg[t]; return (m < 10 ? 0 : m < 20 ? 8 : 16) + (cov ? cov[t] & 7 : 0); };
+    const tf = function (t) { return land[t] ? TF[kindOf(t)] : 0; };
+    const tl = function (t) { return TL[kindOf(t)]; };
+    const cnt = new Uint16Array(8), uni = new Float64Array(cW * cH);   // uni: the one time factor of a cell all of one ground, else 0
+    // land, defence and cover per cell
+    for (let cy = 0; cy < cH; cy++) for (let cx = 0; cx < cW; cx++) {
+      const c = cy * cW + cx;
+      let nl = 0, def = 0, f0 = -1;
+      cnt.fill(0);
+      for (let y = cy * C; y < Math.min(H, cy * C + C); y++) for (let x = cx * C; x < Math.min(W, cx * C + C); x++) {
+        const t = y * W + x;
+        if (!land[t]) continue;
+        nl++;
+        const d = tl(t); if (d > def) def = d;
+        // one time factor for all its tiles and no river: the way through is straight (uni)
+        const f = ft && (ft[t] & 3) ? 0 : tf(t);
+        f0 = f0 < 0 ? f : f0 === f ? f0 : 0;
+        if (cov) cnt[cov[t]]++;
+      }
+      cLand[c] = nl;
+      cDef[c] = nl ? Math.min(255, Math.round(Math.min(def, L) * 64)) : 0;
+      uni[c] = nl === C * C && f0 > 0 ? f0 : 0;
+      let best = 0;
+      for (let k = 1; k < 8; k++) if (cnt[k] > cnt[best]) best = k;
+      cCover[c] = nl ? (cov ? best : 1) : 0;
+    }
+    // the speed per direction: over the 2C x C tiles of the cell and its neighbour (rotated so the
+    // way always runs along u = 0 .. 2C-1, across v = 0 .. C-1), a sweep along u with moves across
+    // inside each step (a way that turns back is not looked for: at 2C tiles it hardly ever pays).
+    const K = 2 * C, cost = new Float64Array(K * C), riv = new Uint8Array(K * C), dist = new Float64Array(K * C), free = new Uint8Array(K * C);
+    const INF = 1e9;
+    const DX = [0, 1, 0, -1], DY = [-1, 0, 1, 0];
+    for (let cy = 0; cy < cH; cy++) for (let cx = 0; cx < cW; cx++) {
+      const c = cy * cW + cx;
+      if (!cLand[c]) continue;
+      for (let d = 0; d < 4; d++) {
+        const nx = cx + DX[d], ny = cy + DY[d];
+        if (nx < 0 || ny < 0 || nx >= cW || ny >= cH || !cLand[ny * cW + nx]) { cSpd[c * 4 + d] = 0; continue; }
+        const nc = ny * cW + nx;
+        if (uni[c] && uni[nc]) { cSpd[c * 4 + d] = Math.max(1, Math.min(255, Math.round(128 * K / (C * (uni[c] + uni[nc]))))); continue; }
+        // tile (u, v) of the strip: u along the way, v across
+        let anyRiv = 0;
+        for (let u = 0; u < K; u++) for (let v = 0; v < C; v++) {
+          let x, y;
+          if (d === 1) { x = cx * C + u; y = cy * C + v; }
+          else if (d === 3) { x = cx * C + C - 1 - u; y = cy * C + v; }
+          else if (d === 2) { x = cx * C + v; y = cy * C + u; }
+          else { x = cx * C + v; y = cy * C + C - 1 - u; }
+          const i = u * C + v;
+          if (x >= W || y >= H) { cost[i] = 0; riv[i] = 0; continue; }
+          const t = y * W + x;
+          cost[i] = tf(t); riv[i] = ft && (ft[t] & 3) ? 1 : 0; anyRiv |= riv[i];
+        }
+        // the river check looks only at the half of each cell next to the shared edge, so a river on
+        // the far edge of the neighbour belongs to that edge, not to this one
+        const h0 = C >> 1, h1 = C + (C >> 1);
+        const sweep = function (noRiver) {
+          for (let u = 0; u < K; u++) {
+            for (let v = 0; v < C; v++) {
+              const i = u * C + v, k = cost[i];
+              free[i] = k > 0 && !(noRiver && riv[i] && u >= h0 && u < h1);
+              dist[i] = !free[i] ? INF : u === 0 ? k : dist[i - C] < INF ? dist[i - C] + k : INF;
+            }
+            for (let v = 1; v < C; v++) { const i = u * C + v; if (free[i] && dist[i - 1] + cost[i] < dist[i]) dist[i] = dist[i - 1] + cost[i]; }
+            for (let v = C - 2; v >= 0; v--) { const i = u * C + v; if (free[i] && dist[i + 1] + cost[i] < dist[i]) dist[i] = dist[i + 1] + cost[i]; }
+          }
+          let m = INF;
+          for (let v = 0; v < C; v++) if (dist[(K - 1) * C + v] < m) m = dist[(K - 1) * C + v];
+          return m;
+        };
+        const all = sweep(false);
+        if (all >= INF) { cSpd[c * 4 + d] = 0; continue; }
+        cSpd[c * 4 + d] = Math.max(1, Math.min(255, Math.round(128 * K / all)));
+        if (anyRiv && sweep(true) >= INF) cRiv[c] |= 1 << d;
+      }
+    }
+    map.cW = cW; map.cH = cH;
+    map.cLand = cLand; map.cSpd = cSpd; map.cDef = cDef; map.cRiv = cRiv; map.cCover = cCover;
+    return map;
   };
 })(globalThis.G = globalThis.G || {});
 
@@ -2139,7 +2256,17 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     // current war (p.warNow) starts over after warReset ticks without paying; p.warSum counts it all.
     // A conquest pays no bounty, only the gold the loser still has (bounty). Land pays no gold: from the first build land paid
     // 0.09 x tiles^0.75 a tick; taken out the same day (wish: gold by land would only even out the cost of war)
-    warGold: 8, warBot: 0.5, warStarve: 0.05, warReset: 200
+    warGold: 8, warBot: 0.5, warStarve: 0.05, warReset: 200,
+    // Plan 5, cells (only with the switch opts.zellen, G.cellLayer in src/01_map.js): what crossing a
+    // river on the edge of a cell costs (time factor, as G.TERRAIN.riverSpeed), and the highest
+    // defence factor a cell keeps (cDef)
+    cellRiver: 4, cellDefMax: 4,
+    // Plan 5, step 1.2, with cells: a building needs buildGap cells all round its own to be the owner's
+    // or water (not at the front); on a landmass under isleMass tiles buildings keep isleStruct of
+    // structDist apart (isleMass: Lenno decides, 400 for a start)
+    buildGap: 1, isleMass: 400, isleStruct: 0.5,
+    // with cells, the front on free land counts this share of its tiles (a front of cells is longer)
+    cellFront: 0.9
   };
   G.isPlane = function (t) { return t >= UT.BOMBER && t <= UT.FIGHTER; };
   G.LANG_WEAPON = function (t) { return t >= UT.CLUSTER && t <= UT.SRBM; };
@@ -2199,7 +2326,7 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     this.map = map; this.W = map.W; this.H = map.H; this.N = map.N; this.S = map.S;
     this.opts = Object.assign({
       seed: 1, difficulty: 1, bots: 100, nations: true, instantBuild: false,
-      infiniteGold: false, infiniteTroops: false, allTech: false, spawnTicks: 150, autoSpawn: false, me: 0, pfeile: false, netz: true, punkt: false, aufstellung: true, kessel: true, schwung: true, bahn: true, hafen: true
+      infiniteGold: false, infiniteTroops: false, allTech: false, zellen: false, spawnTicks: 150, autoSpawn: false, me: 0, pfeile: false, netz: true, punkt: false, aufstellung: true, kessel: true, schwung: true, bahn: true, hafen: true
     }, opts || {});
     // two switches (doku/pfeile.md): `pfeile` plans arrows and launches them together;
     // `netz` lets a person paint the net (without it the troops stand evenly, nothing to set)
@@ -2264,6 +2391,13 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     this.pathLeg = new G.Pathfinder(map, 160000); this.pathCache = new Map(); this.pathQ = []; this.pathJob = null;
     this.pathNear = new G.Pathfinder(map, 260000); this.nearQ = []; this.nearJob = null;   // short hops: a window of at most 260 000 tiles
     this.lang = !!this.opts.lang;         // mode «Langes Spiel»
+    // Plan 5 (doku/plan-5-leistung.md), still a test behind the switch «Stücke 4×4 (Test, Langes
+    // Spiel)», off by default: an attack takes the land in cells of G.CELL x G.CELL tiles at once.
+    // Off, the game stays exactly as before (checksums).
+    this.zell = this.lang && !!this.opts.zellen;
+    // plan 5, step 1.2: with the switch the land belongs to cells (cOwner, takeCell); owner per tile
+    // follows it (owner[t] === cOwner[cellAt(t)] for every land tile, checkCells)
+    if (this.zell) { G.cellLayer(map); this.cOwner = new Uint16Array(map.cW * map.cH); }
     const LW = this.lang ? G.LANG.world : 1, LA = this.lang ? G.LANG.air : 1;
     this.langEarly = 0;                  // «Langes Spiel»: ticks a scene adds to the game time for the nuclear weapons
     this.wearFrom = G.LANG.wearFrom;     // «Langes Spiel»: from this tick of play on, over-dense fronts wear (a scene may move it)
@@ -2505,7 +2639,41 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     if (y > 0) this.fixBorder(t - W);
     if (y < this.H - 1) this.fixBorder(t + W);
   };
-  Game.prototype.conquer = function (p, t) {
+  // Plan 5, cells (this.zell): the cell of a tile, and taking a whole cell. Every change of owner goes
+  // through takeCell with the switch: conquer and relinquish of one tile take or free its whole cell.
+  Game.prototype.cellAt = function (t) {
+    const W = this.W, C = G.CELL, x = t % W;
+    return (((t - x) / W / C) | 0) * Math.ceil(W / C) + ((x / C) | 0);   // (map.cW, also on the page)
+  };
+  // p takes all land of cell c (p null: the cell falls free); then the borders of the cell and of the
+  // tiles round it once. Returns how many tiles changed hands.
+  Game.prototype.takeCell = function (p, c) {
+    const W = this.W, H = this.H, C = G.CELL, cW = this.map.cW, land = this.map.land, own = this.owner, id = p ? p.id : 0;
+    const bx = (c % cW) * C, by = ((c - c % cW) / cW) * C, ex = Math.min(W, bx + C), ey = Math.min(H, by + C);
+    this.cOwner[c] = id;
+    let n = 0;
+    for (let y = by; y < ey; y++) for (let x = bx, t = y * W + bx; x < ex; x++, t++) {
+      if (!land[t] || own[t] === id) continue;
+      if (p) this.conquer(p, t, true); else this.relinquish(t, true);
+      n++;
+    }
+    if (!n) return 0;
+    for (let y = by; y < ey; y++) for (let x = bx, t = y * W + bx; x < ex; x++, t++) if (land[t]) this.fixBorder(t);
+    // the ring round the cell, corners left out (as fixAround)
+    for (let x = bx; x < ex; x++) { if (by > 0) this.fixBorder((by - 1) * W + x); if (ey < H) this.fixBorder(ey * W + x); }
+    for (let y = by; y < ey; y++) { if (bx > 0) this.fixBorder(y * W + bx - 1); if (ex < W) this.fixBorder(y * W + ex); }
+    return n;
+  };
+  // Only for tests: whether every land tile has the owner of its cell. Returns the first tile that
+  // does not, or -1.
+  Game.prototype.checkCells = function () {
+    if (!this.zell) return -1;
+    const land = this.map.land, own = this.owner, co = this.cOwner;
+    for (let t = 0; t < this.N; t++) if (land[t] && own[t] !== co[this.cellAt(t)]) return t;
+    return -1;
+  };
+  Game.prototype.conquer = function (p, t, noFix) {   // noFix: from takeCell, which fixes the borders of the whole cell
+    if (this.zell && !noFix) { if (this.owner[t] !== p.id) this.takeCell(p, this.cellAt(t)); return; }
     const own = this.owner, prev = own[t], id = p.id;
     if (prev === id) return;
     if (prev) { const q = this.players[prev]; q.tiles--; q.border.delete(t); this.edge[t >> 5] &= ~(1 << (t & 31)); q.lastChange = this.ticks; if (q.post) this.postLose(q, t); }
@@ -2520,10 +2688,13 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     if (x > p.x1) p.x1 = x;
     if (y < p.y0) p.y0 = y;
     if (y > p.y1) p.y1 = y;
-    this.fixAround(t); this.dirtyFlag.set(t, 2);
+    if (!noFix) this.fixAround(t);
+    else this.markDirty(t);   // in the list before the flag 2, or the tile never crosses to the page (src/05b_sync.js)
+    this.dirtyFlag.set(t, 2);
     if (this.structAt.size) { const u = this.structAt.get(t); if (u) this.captureUnit(u, p); }
   };
-  Game.prototype.relinquish = function (t) {
+  Game.prototype.relinquish = function (t, noFix) {
+    if (this.zell && !noFix) { if (this.owner[t]) this.takeCell(null, this.cellAt(t)); return; }
     const own = this.owner, prev = own[t];
     if (!prev) return;
     const q = this.players[prev];
@@ -2531,7 +2702,8 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     if (this.lang) this.langTake(null, prev, t);
     if (this.res || this.markt) this.resMove(prev, 0, t);
     if (q.post) this.postLose(q, t);
-    this.fixAround(t); this.dirtyFlag.set(t, 2);
+    if (!noFix) this.fixAround(t); else this.markDirty(t);
+    this.dirtyFlag.set(t, 2);
     if (this.structAt.size) { const u = this.structAt.get(t); if (u) this.removeUnit(u); }
   };
   Game.prototype.forTiles = function (p, fn) {
@@ -3278,7 +3450,9 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     if (at.troops < 1) { if (at.want > 0) return; this.endAttack(at, false); return; }
     if (t && this.lang) this.warPay(at, a, t);   // «Langes Spiel», plan 4: war costs gold (src/04c_lang.js)
     const own = this.owner, map = this.map, mg = map.mag, W = this.W, H = this.H, aid = a.id;
-    const n = at.front.size + this.rng.int(0, 5);
+    // plan 5, cells: on free land the budget grows with the front, and a front of cells is about a
+    // tenth longer than one of tiles (test/kampf.js zellen): counted at G.LANG.cellFront of it
+    const n = (this.zell && !t ? at.front.size * G.LANG.cellFront : at.front.size) + this.rng.int(0, 5);
     const CB = G.COMBAT, dAvg = t ? t.troops / Math.max(1, t.tiles) : 0;
     const narrow = at.goal >= 0 || at.spot >= 0;
     // («Feste Grenzen» capped until 23.11.2026 what a narrow attack could bring to bear, two per
@@ -3349,14 +3523,31 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
         if (dt !== undefined && dt < headLimit) { defer.push(tile); continue; }
       }
       this.addFront(at, tile);
+      // plan 5, cells: the whole cell of this tile comes along (all of it is the defender's, checkCells),
+      // paid as that many tiles like this one (kc); with the switch off kc is 1 and nothing changes
+      const cc = this.zell ? this.cellAt(tile) : -1, kc = cc >= 0 ? map.cLand[cc] : 1;
       const m = mg[tile];
       // what the ground adds, as factors over open lowland
-      let gl = m < 10 ? 1 : m < 20 ? 1.25 : 1.5, gs = m < 10 ? 1 : m < 20 ? 1.2121 : 1.5152;
-      gl *= G.groundLoss(map, tile); gs *= G.groundSpeed(map, tile);
-      if (cov) {
-        const f = ft[tile];
-        if (f & 2) { gl *= TR.greatLoss; gs *= TR.greatSpeed; }
-        else if (f & 1) { gl *= TR.riverLoss; gs *= TR.riverSpeed; }
+      let gl, gs, cs = 0;
+      if (cc >= 0) {
+        // plan 5, cells: the ground of the cell in the direction of the attack (cSpd, from the cell it
+        // comes from), its defence (cDef) and a river on the edge it crosses (cRiv), G.cellLayer
+        const cW = map.cW, d = x > 0 && own[tile - 1] === aid ? 1 : x < W - 1 && own[tile + 1] === aid ? 3 : y > 0 && own[tile - W] === aid ? 2 : 0;
+        const from = d === 1 ? cc - 1 : d === 3 ? cc + 1 : d === 2 ? cc - cW : cc + cW;
+        cs = from >= 0 && from < map.cLand.length ? map.cSpd[from * 4 + d] : 0;
+        if (cs) {
+          gs = 128 / cs; gl = map.cDef[cc] / 64;
+          if (map.cRiv[from] & (1 << d)) { gs *= G.LANG.cellRiver; gl *= TR.riverLoss; }
+        }
+      }
+      if (!cs) {
+        gl = m < 10 ? 1 : m < 20 ? 1.25 : 1.5; gs = m < 10 ? 1 : m < 20 ? 1.2121 : 1.5152;
+        gl *= G.groundLoss(map, tile); gs *= G.groundSpeed(map, tile);
+        if (cov) {
+          const f = ft[tile];
+          if (f & 2) { gl *= TR.greatLoss; gs *= TR.greatSpeed; }
+          else if (f & 1) { gl *= TR.riverLoss; gs *= TR.riverSpeed; }
+        }
       }
       // Ground, defence posts and fallout weigh fully against a realm (as OpenFront); empty land is
       // taken almost as fast in the mountains as on the plain (`TR.free`).
@@ -3404,23 +3595,28 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
           // every tile is dearer and slower
           const MO = G.MOMENTUM, wide = Math.max(4, at.width || 0);
           const fade = this.cellRail && this.CW ? 1 - (1 - MO.railFade) * (1 - this.cellRail[this.cellOf(tile)]) / 0.8 : 1;
-          at.mom -= MO.decay * within(loss / (2 * CB.base), 0.25, 4) / wide * fade * (this.lang && this.has(a, 'heer4') ? 0.7 : 1);
+          at.mom -= kc * MO.decay * within(loss / (2 * CB.base), 0.25, 4) / wide * fade * (this.lang && this.has(a, 'heer4') ? 0.7 : 1);
           const k = Math.max(at.mom, MO.slow);   // at most half as fast (until 23.11.2026 down to a quarter: a tired wedge froze)
           loss /= Math.sqrt(k); used /= Math.min(1.25, k);
         }
-        if (pc) this.postTake(t, pc, dAvg * Math.pow(dk, CB.dFall));
-        else t.troops = Math.max(0, t.troops - dAvg);
+        if (pc) this.postTake(t, pc, kc * dAvg * Math.pow(dk, CB.dFall));
+        else t.troops = Math.max(0, t.troops - kc * dAvg);
       } else {
         loss = a.type === PT.BOT ? mag / 10 : mag / 5;
         used = within(2000 * Math.max(10, speed) / at.troops, 5, 100);
       }
-      budget -= used; at.troops -= loss; cap--;
-      if (room) t.lossN++;
+      budget -= kc * used; at.troops -= kc * loss; cap -= kc;
+      if (room) t.lossN += kc;
       if (aimed && dt !== undefined && dt < at.head) at.head = dt;
-      at.taken = (at.taken || 0) + 1;
+      at.taken = (at.taken || 0) + kc;
       at.took = this.ticks;
       if (at.mom !== undefined) (a.tired || (a.tired = new Map())).set(this.zoneOf(tile), this.ticks);
-      this.conquer(a, tile);
+      if (cc >= 0) {
+        // the whole cell, then the defender's tiles round it onto the front
+        this.takeCell(a, cc);
+        const C = G.CELL, cW = map.cW, bx = (cc % cW) * C, by = ((cc - cc % cW) / cW) * C, ex = Math.min(W, bx + C), ey = Math.min(H, by + C);
+        for (let yy = by; yy < ey; yy++) for (let xx = bx, q = yy * W + bx; xx < ex; xx++, q++) if (q !== tile && map.land[q]) { at.front.delete(q); this.addFront(at, q); }
+      } else this.conquer(a, tile);
       if (t && t.tiles < 100) { this.finishOff(a, t); this.endAttack(at, true); return; }
       if (at.mom !== undefined && at.mom < G.MOMENTUM.stop) {
         // out of momentum: the attack halts, and those still in it stay as defenders of what they took
@@ -3431,7 +3627,9 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
       }
     }
     at.carry = Math.min(0, budget);
-    if (cap !== Infinity) at.capC = Math.max(0, Math.min(1, cap));
+    // plan 5, cells: what a cell took beyond this tick's share is owed to the next ticks (debt), so
+    // cells go no faster than tiles
+    if (cap !== Infinity) at.capC = this.zell ? Math.min(1, cap) : Math.max(0, Math.min(1, cap));
     this.redefer(at, defer);
   };
   // Tiles a thrust's head had to leave for later go back onto its front for the next tick.
@@ -3492,8 +3690,29 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
 
   // ---------- cut-off pockets ----------
   Game.prototype.removeClusters = function (p) {
+    const clusters = this.zell ? this.cellClusters(p) : [];
+    if (!this.zell) this.tileClusters(p, clusters);
+    if (!clusters.length) return;
+    let mi = 0;
+    for (let i = 1; i < clusters.length; i++) if (clusters[i].length > clusters[mi].length) mi = i;
+    for (let i = 0; i < clusters.length; i++) {
+      if (p.tiles <= 0) return;
+      // With pockets that hold out (`kessel`, Grenzland) the main body of a realm is never handed
+      // over for being enclosed: it has to be conquered. OpenFront (and Feste Grenzen) give it away.
+      if (i === mi && this.kessel && p.post) continue;
+      const cl = this.zell ? this.cellEdge(p, clusters[i]) : clusters[i];
+      if (!(i === mi ? this.enclosed(p, cl) : this.surrounded(p, cl))) continue;
+      // a pocket of a person or a nation holds out for a while (`G.KESSEL`) before it gives up;
+      // meanwhile it can break out or be relieved, and its troops starve (03b_posture.js)
+      if (this.kessel && p.post && !this.pocketReady(p, cl)) continue;
+      if (this.lang) this.fallPocket(p, cl);   // «Langes Spiel»: bit by bit, to those who border it
+      else this.capturePocket(p, cl);
+    }
+  };
+  // The edge of a realm in clusters: its border tiles joined by their eight neighbours.
+  Game.prototype.tileClusters = function (p, clusters) {
     const W = this.W, H = this.H, own = this.owner, id = p.id, st = this.stamp, sid = this.nextSid();
-    const border = p.border, eb = this.edge, clusters = [];
+    const border = p.border, eb = this.edge;
     for (const start of border) {
       if (st[start] === sid) continue;
       const cl = [start];
@@ -3513,21 +3732,48 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
       }
       clusters.push(cl);
     }
-    if (!clusters.length) return;
-    let mi = 0;
-    for (let i = 1; i < clusters.length; i++) if (clusters[i].length > clusters[mi].length) mi = i;
-    for (let i = 0; i < clusters.length; i++) {
-      if (p.tiles <= 0) return;
-      // With pockets that hold out (`kessel`, Grenzland) the main body of a realm is never handed
-      // over for being enclosed: it has to be conquered. OpenFront (and Feste Grenzen) give it away.
-      if (i === mi && this.kessel && p.post) continue;
-      if (!(i === mi ? this.enclosed(p, clusters[i]) : this.surrounded(p, clusters[i]))) continue;
-      // a pocket of a person or a nation holds out for a while (`G.KESSEL`) before it gives up;
-      // meanwhile it can break out or be relieved, and its troops starve (03b_posture.js)
-      if (this.kessel && p.post && !this.pocketReady(p, clusters[i])) continue;
-      if (this.lang) this.fallPocket(p, clusters[i]);   // «Langes Spiel»: bit by bit, to those who border it
-      else this.capturePocket(p, clusters[i]);
+  };
+  // Plan 5, cells (this.zell): a fresh mark for one search over the cells (cSt), as nextSid for tiles.
+  Game.prototype.cellSid = function () {
+    if (!this.cSt) this.cSt = new Uint32Array(Math.ceil(this.W / G.CELL) * Math.ceil(this.H / G.CELL));
+    if (++this.cSid > 4e9 || !this.cSid) { this.cSid = 1; this.cSt.fill(0); }
+    return this.cSid;
+  };
+  // The cells holding p's border, in clusters joined by their eight neighbours: 16 times fewer steps
+  // than the tiles. Sizes in border tiles, as tileClusters, so the main body is the largest.
+  Game.prototype.cellClusters = function (p) {
+    const cW = Math.ceil(this.W / G.CELL), cH = Math.ceil(this.H / G.CELL), st = this.cSt || (this.cellSid(), this.cSt);
+    const mark = this.cellSid(), seen = this.cellSid(), cells = [], clusters = [];
+    for (const t of p.border) { const c = this.cellAt(t); if (st[c] !== mark) { st[c] = mark; cells.push(c); } }
+    for (let s = 0; s < cells.length; s++) {
+      if (st[cells[s]] === seen) continue;
+      const cl = [cells[s]];
+      st[cells[s]] = seen;
+      for (let i = 0; i < cl.length; i++) {
+        const c = cl[i], x = c % cW, y = (c - x) / cW;
+        for (let dy = -1; dy <= 1; dy++) {
+          const yy = y + dy;
+          if (yy < 0 || yy >= cH) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const xx = x + dx;
+            if (xx < 0 || xx >= cW || (!dx && !dy)) continue;
+            const n = yy * cW + xx;
+            if (st[n] === mark) { st[n] = seen; cl.push(n); }
+          }
+        }
+      }
+      clusters.push(cl);
     }
+    return clusters;
+  };
+  // The border tiles of p in a cluster of cells (what the checks of a pocket read).
+  Game.prototype.cellEdge = function (p, cl) {
+    const W = this.W, H = this.H, C = G.CELL, cW = Math.ceil(W / C), own = this.owner, eb = this.edge, id = p.id, out = [];
+    for (let i = 0; i < cl.length; i++) {
+      const c = cl[i], bx = (c % cW) * C, by = ((c - c % cW) / cW) * C, ex = Math.min(W, bx + C), ey = Math.min(H, by + C);
+      for (let y = by; y < ey; y++) for (let x = bx, t = y * W + bx; x < ex; x++, t++) if (own[t] === id && (eb[t >> 5] & (1 << (t & 31)))) out.push(t);
+    }
+    return out;
   };
   // How long a pocket has been one: every tile remembers when it was first seen in a pocket and
   // when last; a pocket seen again within `G.KESSEL_GAP` ticks keeps its start. True once it has
@@ -3592,6 +3838,7 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
   // The job (p.fall) is worked off every tick (tickFall); a pocket already falling is not started again.
   Game.prototype.fallPocket = function (p, cl) {
     const jobs = p.fall || (p.fall = []);
+    if (this.zell) { this.fallPocketCells(p, cl, jobs); return; }
     for (let k = 0; k < jobs.length; k++) if (jobs[k].set.has(cl[0])) return;
     const W = this.W, H = this.H, own = this.owner, id = p.id, set = new Set(), list = [], count = new Map();
     for (let i = 0; i < cl.length; i++) if (own[cl[i]] === id && !set.has(cl[i])) { set.add(cl[i]); list.push(cl[i]); }
@@ -3610,6 +3857,58 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     if (!taker || !list.length) return;
     jobs.push({ set: set, list: list, i: 0, acc: 0, taker: taker, n: list.length <= G.LANG.pocketAll ? Infinity : Math.max(G.LANG.pocketAll, G.LANG.pocketShare * list.length) / 10 });
   };
+  // Plan 5, cells: the same over the cells of the pocket (set: cells, list: one tile of each, from the
+  // edge inward); its tempo counts the tiles (pocketAll, pocketShare), tickFall takes a cell at a time.
+  Game.prototype.fallPocketCells = function (p, cl, jobs) {
+    const W = this.W, H = this.H, C = G.CELL, cW = Math.ceil(W / C), cH = Math.ceil(H / C), co = this.cOwner, cLand = this.map.cLand, land = this.map.land, id = p.id;
+    const c0 = this.cellAt(cl[0]);
+    for (let k = 0; k < jobs.length; k++) if (jobs[k].set.has(c0)) return;
+    const set = new Set(), cells = [], list = [], count = new Map();
+    for (let i = 0; i < cl.length; i++) { const c = this.cellAt(cl[i]); if (co[c] === id && !set.has(c)) { set.add(c); cells.push(c); list.push(cl[i]); } }
+    let n = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i], x = c % cW, y = (c - x) / cW;
+      n += cLand[c];
+      for (let k = 0; k < 4; k++) {
+        const nx = k === 0 ? x - 1 : k === 1 ? x + 1 : x, ny = k === 2 ? y - 1 : k === 3 ? y + 1 : y;
+        if (nx < 0 || ny < 0 || nx >= cW || ny >= cH) continue;
+        const d = ny * cW + nx, o = co[d];
+        if (o === id) {
+          if (!set.has(d)) {
+            set.add(d); cells.push(d);
+            let r = -1;   // a tile of it, the first land in it
+            for (let yy = ny * C; yy < Math.min(H, ny * C + C) && r < 0; yy++) for (let xx = nx * C, t = yy * W + xx; xx < Math.min(W, nx * C + C); xx++, t++) if (land[t]) { r = t; break; }
+            list.push(r);
+          }
+        } else if (o && cLand[d]) count.set(o, (count.get(o) || 0) + 1);
+      }
+    }
+    let taker = 0, best = 0;
+    for (const e of count) if (e[1] > best && !this.friendly(p, this.players[e[0]])) { best = e[1]; taker = e[0]; }
+    if (!taker || !list.length) return;
+    jobs.push({ set: set, list: list, i: 0, acc: 0, taker: taker, n: n <= G.LANG.pocketAll ? Infinity : Math.max(G.LANG.pocketAll, G.LANG.pocketShare * n) / 10 });
+  };
+  // Plan 5, cells: the neighbour (not friendly to p) with the most tiles along the outside of t's cell,
+  // 0 if none; -1 if p's own land outside the pocket touches it (the pocket is relieved).
+  Game.prototype.fallCell = function (p, j, t) {
+    const W = this.W, H = this.H, C = G.CELL, own = this.owner, id = p.id;
+    const x0 = t % W - (t % W) % C, y0 = ((t - t % W) / W) - ((t - t % W) / W) % C, x1 = Math.min(W, x0 + C), y1 = Math.min(H, y0 + C);
+    const cnt = this.fallCnt || (this.fallCnt = new Map());
+    cnt.clear();
+    for (let k = 0; k < 4; k++) {   // left, right, up, down: on a tie the first wins, as for a tile
+      const vert = k >= 2, fixed = k === 0 ? x0 - 1 : k === 1 ? x1 : k === 2 ? y0 - 1 : y1;
+      if (fixed < 0 || (vert ? fixed >= H : fixed >= W)) continue;
+      for (let i = vert ? x0 : y0; i < (vert ? x1 : y1); i++) {
+        const n = vert ? fixed * W + i : i * W + fixed, o = own[n];
+        if (!o) continue;
+        if (o === id) { if (!j.set.has(this.cellAt(n))) return -1; continue; }
+        cnt.set(o, (cnt.get(o) || 0) + 1);
+      }
+    }
+    let bo = 0, bc = 0;
+    for (const e of cnt) if (e[1] > bc && !this.friendly(p, this.players[e[0]])) { bc = e[1]; bo = e[0]; }
+    return bo;
+  };
   Game.prototype.tickFall = function (p) {
     const W = this.W, H = this.H, own = this.owner, id = p.id, jobs = p.fall;
     for (let k = jobs.length - 1; k >= 0; k--) {
@@ -3621,11 +3920,17 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
         if (own[t] !== id) continue;
         const x = t % W, y = (t - x) / W;
         let bo = 0, bc = 0, free = false;
-        for (let a = 0; a < 4 && !free; a++) {
+        if (this.zell) {
+          // plan 5, cells: who touches the cell most, counted over the tiles round it
+          const r = this.fallCell(p, j, t);
+          if (r < 0) { j.i = j.list.length; break; }   // relieved
+          bo = r;
+        }
+        for (let a = 0; a < 4 && !free && !this.zell; a++) {
           const ax = a === 0 ? x - 1 : a === 1 ? x + 1 : x, ay = a === 2 ? y - 1 : a === 3 ? y + 1 : y;
           if (ax < 0 || ay < 0 || ax >= W || ay >= H) continue;
           const o = own[ay * W + ax];
-          if (o === id) { if (!j.set.has(ay * W + ax)) free = true; continue; }   // own land outside the pocket: relieved
+          if (o === id) { if (!j.set.has(this.zell ? this.cellAt(ay * W + ax) : ay * W + ax)) free = true; continue; }   // own land outside the pocket: relieved
           if (!o || o === bo) continue;
           let c = 0;
           for (let b = 0; b < 4; b++) {
@@ -3637,7 +3942,8 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
         if (free) { j.i = j.list.length; break; }   // the pocket is relieved: what is left holds
         const q = this.players[bo || j.taker];
         if (!q || !q.alive || this.friendly(p, q)) continue;
-        this.conquer(q, t); j.acc--; last = q;
+        const pt = p.tiles;
+        this.conquer(q, t); j.acc -= this.zell ? pt - p.tiles : 1; last = q;   // plan 5: a cell counts as its tiles
         if (p.tiles <= 0) break;
       }
       if (j.i >= j.list.length) jobs.splice(k, 1);
@@ -3672,6 +3978,23 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
       }
     }
     if (!taker) return;
+    if (this.zell) {
+      // plan 5, cells: the pocket by its cells
+      const cW = Math.ceil(W / G.CELL), cH = Math.ceil(H / G.CELL), co = this.cOwner, cs = this.cSt || (this.cellSid(), this.cSt), s = this.cellSid(), c0 = this.cellAt(cl[0]), lst = [c0];
+      let tn = 0;
+      cs[c0] = s;
+      for (let i = 0; i < lst.length; i++) {
+        const c = lst[i], x = c % cW, y = (c - x) / cW;
+        tn += this.map.cLand[c];
+        if (x > 0 && co[c - 1] === id && cs[c - 1] !== s) { cs[c - 1] = s; lst.push(c - 1); }
+        if (x < cW - 1 && co[c + 1] === id && cs[c + 1] !== s) { cs[c + 1] = s; lst.push(c + 1); }
+        if (y > 0 && co[c - cW] === id && cs[c - cW] !== s) { cs[c - cW] = s; lst.push(c - cW); }
+        if (y < cH - 1 && co[c + cW] === id && cs[c + cW] !== s) { cs[c + cW] = s; lst.push(c + cW); }
+      }
+      if (tn === p.tiles) this.loot(taker, p);
+      for (let i = 0; i < lst.length; i++) this.takeCell(taker, lst[i]);
+      return;
+    }
     const st = this.stamp, sid = this.nextSid(), q = this.qFor(p.tiles + 1);   // only own tiles
     let qh = 0, qt = 0;
     q[qt++] = cl[0]; st[cl[0]] = sid;
@@ -5181,6 +5504,15 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     for (let t = 0; t < g.N; t++) if (own[t] && own[t] !== me.id && t % W >= x0 && g.map.land[t]) g.conquer(me, t);
   }
   G.NEUES = [
+    {
+      n: 300, date: '17.12.2026', title: 'Langes Spiel: Land fällt in Stücken (Test)', lang: true, zellen: true,
+      text: 'Test für Plan 5, Schalter «Stücke 4×4 (Test, Langes Spiel)» auf dem Startbildschirm, auch in der Pixel-Version (oder ?zellen=1 in der Adresse): Ein Angriff nimmt ein Stück von 4 × 4 Feldern auf einmal, das Spiel rechnet so weniger. Im normalen Langen Spiel zeichnet die Grafikkarte die Grenze trotzdem weich, und ein Stück füllt sich von der Seite des Angreifers her. In der Pixel-Version sieht man die Stücke noch kantig, die weiche Anzeige kommt dort später. Ohne Schalter bleibt alles wie bisher.',
+      map: { w: 200, h: 100, seed: 990, shapes: [rect(20, 20, 180, 80)] },
+      me: { x: 50, y: 50, box: [0, 0, 100, 100], troops: 200000, gold: 2000000, build: [[UT.CITY, 45, 50, 6]] },
+      foes: [{ name: 'Varnholm', x: 150, y: 50, box: [100, 0, 200, 100], troops: 60000 }],
+      allow: ALL, quest: none,
+      loop: [6, 25, function (Q) { const g = Q.g; if (Q.me.troops < 150000) Q.me.troops = 200000; g.attack(Q.me, Q.foe[0].id, Q.me.troops * 0.6, -1, -1, 0); }]
+    },
     {
       n: 240, date: '17.12.2026', title: 'Langes Spiel: kein Reich fällt in einer Sekunde', lang: true,
       text: 'Ein Angriff durfte einem Reich ab 3000 Feldern nur 3 % pro Sekunde nehmen, darunter gar keine Grenze mehr. Ein Reich knapp über 3000 Feldern, von zwei riesigen Armeen zugleich angegriffen, verlor so fast die Hälfte in einer Sekunde. Jetzt verliert ein Reich an alle Angriffe zusammen höchstens 20 % seines Landes pro Sekunde, egal wie gross es ist. Hier greifen du und Brenna Varnholm gleichzeitig mit grosser Übermacht an: Es fällt Stück für Stück, nicht auf einen Schlag.',
@@ -7005,6 +7337,33 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     if (u.type === UT.SAM && this.lang) { this.samSig = (this.samSig | 0) + 1; this.samSlots(u); }
     if (G.isStation(u.type)) this.railDirty = true;
   };
+  // Plan 5, cells (this.zell): a building only where the G.LANG.buildGap cells round its own are the
+  // same owner's or water, so not at the front.
+  Game.prototype.cellsHeld = function (t) {
+    // read from the tiles (owner[t] === cOwner of its cell), so the page can ask it too (no cOwner there)
+    const W = this.W, H = this.H, C = G.CELL, r = G.LANG.buildGap * C, own = this.owner, land = this.map.land, id = own[t];
+    const x = t % W, y = (t - x) / W, bx = x - x % C, by = y - y % C;
+    for (let yy = Math.max(0, by - r); yy < Math.min(H, by + C + r); yy++) {
+      for (let xx = Math.max(0, bx - r), k = yy * W + xx; xx < Math.min(W, bx + C + r); xx++, k++) if (land[k] && own[k] !== id) return false;
+    }
+    return true;
+  };
+  // The least distance between buildings at tile t: with cells smaller on a small island
+  // (landmass under G.LANG.isleMass tiles, G.LANG.isleStruct of it). The landmass is counted by a
+  // search that stops at isleMass tiles (no table of all landmasses: 25 MB on the Earth).
+  Game.prototype.structGap = function (t) {
+    const d = this.R.structDist;
+    if (!this.zell || !this.map.land[t]) return d;
+    const W = this.W, N = this.N, land = this.map.land, M = G.LANG.isleMass, seen = new Set([t]), q = [t];
+    for (let i = 0; i < q.length && q.length < M; i++) {
+      const c = q[i], x = c % W;
+      if (x > 0 && land[c - 1] && !seen.has(c - 1)) { seen.add(c - 1); q.push(c - 1); }
+      if (x < W - 1 && land[c + 1] && !seen.has(c + 1)) { seen.add(c + 1); q.push(c + 1); }
+      if (c >= W && land[c - W] && !seen.has(c - W)) { seen.add(c - W); q.push(c - W); }
+      if (c + W < N && land[c + W] && !seen.has(c + W)) { seen.add(c + W); q.push(c + W); }
+    }
+    return q.length < M ? d * G.LANG.isleStruct : d;
+  };
   Game.prototype.structNear = function (t, d) {
     const W = this.W, x = t % W, y = (t / W) | 0, d2 = d * d;
     for (const u of this.structAt.values()) {
@@ -7122,11 +7481,12 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
  res.why = 'Braucht Forschung: ' + G.TECH_BY[this.techFor(UT.SAM, cls)].name; return res; }
       if (this.owner[tile] !== p.id && !host) { res.why = this.lang && this.owner[tile] && p.allies.has(this.owner[tile]) ? this.baseWhy(p, tile, type) : 'Nur auf eigenem Gebiet'; return res; }
       res.base = host;
+      if (this.zell && !this.cellsHeld(tile)) { res.why = 'Zu nah an der Grenze'; return res; }   // plan 5: not a cell before the border
       if (type === UT.PORT) {
         const t = this.portSite(host || p, tile);
         if (t < 0) { res.why = 'Keine freie Küste in der Nähe'; return res; }
         res.tile = t;
-      } else if (this.structNear(tile, this.R.structDist)) { res.why = 'Zu nah an einem anderen Gebäude'; return res; }
+      } else if (this.structNear(tile, this.structGap(tile))) { res.why = 'Zu nah an einem anderen Gebäude'; return res; }
       else if (type === UT.FACTORY && this.bahn && this.factoryNear(tile)) { res.why = 'Zu nah an einer anderen Fabrik'; return res; }
     } else if (type === UT.MINE) {
       res.why = this.lang ? this.mineWhy(p, tile, res) : 'Nicht möglich';
@@ -7267,6 +7627,58 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     p.cc = set; p.ccAt = p.lastChange;
     return set;
   };
+  // Plan 5, cells: per cell of the map its first land tile and whether it holds a coast tile, worked out
+  // once per map (also on the page, which asks boatPlan too).
+  G.cellCoast = function (map) {
+    if (map.cRep) return map;
+    const C = G.CELL, W = map.W, H = map.H, cW = Math.ceil(W / C), cH = Math.ceil(H / C), rep = new Int32Array(cW * cH).fill(-1), sh = new Uint8Array(cW * cH);
+    for (let y = 0; y < H; y++) for (let x = 0, t = y * W; x < W; x++, t++) {
+      if (!map.land[t]) continue;
+      const c = ((y / C) | 0) * cW + ((x / C) | 0);
+      if (rep[c] < 0) rep[c] = t;
+      if (map.shore[t] === 1) sh[c] = 1;
+    }
+    map.cRep = rep; map.cShore = sh;
+    return map;
+  };
+  // The nearest coast tile of tid from `tile` on water of one of `comps`, by a search over tid's cells;
+  // its water tile in this.bpWater. -1 if none within 375 cells.
+  Game.prototype.boatDst = function (tid, tile, comps) {
+    const map = G.cellCoast(this.map), W = this.W, H = this.H, C = G.CELL, cW = Math.ceil(W / C), cH = Math.ceil(H / C);
+    const own = this.owner, land = map.land, shore = map.shore, wc = map.wcomp, rep = map.cRep, csh = map.cShore;
+    const st = this.bpSt || (this.bpSt = new Uint32Array(cW * cH)), q = this.bpQ || (this.bpQ = new Int32Array(4 * 375 + 4));
+    if (++this.bpSid > 4e9 || !this.bpSid) { this.bpSid = 1; st.fill(0); }
+    const sid = this.bpSid, c0 = this.cellAt(tile);
+    let qh = 0, qt = 0;
+    q[qt++] = c0; st[c0] = sid;
+    while (qh < qt && qh < 375) {
+      const c = q[qh++], cx = c % cW, cy = (c - cx) / cW;
+      if (csh[c]) {
+        for (let y = cy * C; y < Math.min(H, cy * C + C); y++) {
+          for (let x = cx * C, t = y * W + x; x < Math.min(W, cx * C + C); x++, t++) {
+            if (shore[t] !== 1 || own[t] !== tid) continue;
+            for (let k = 0; k < 4; k++) {
+              let n;
+              if (k === 0) { if (x === 0) continue; n = t - 1; }
+              else if (k === 1) { if (x === W - 1) continue; n = t + 1; }
+              else if (k === 2) { if (y === 0) continue; n = t - W; }
+              else { if (y === H - 1) continue; n = t + W; }
+              if (!land[n] && comps.has(wc[n])) { this.bpWater = n; return t; }
+            }
+          }
+        }
+      }
+      for (let k = 0; k < 4; k++) {
+        let n;
+        if (k === 0) { if (cx === 0) continue; n = c - 1; }
+        else if (k === 1) { if (cx === cW - 1) continue; n = c + 1; }
+        else if (k === 2) { if (cy === 0) continue; n = c - cW; }
+        else { if (cy === cH - 1) continue; n = c + cW; }
+        if (st[n] !== sid && rep[n] >= 0 && own[rep[n]] === tid) { st[n] = sid; q[qt++] = n; }
+      }
+    }
+    return -1;
+  };
   // Find where a boat would land near the tile and where it would set out from.
   Game.prototype.boatPlan = function (p, tile) {
     const map = this.map, land = map.land, shore = map.shore, wc = map.wcomp, own = this.owner, W = this.W, H = this.H;
@@ -7276,9 +7688,16 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     if (tid && this.friendly(p, this.players[tid])) return null;
     const comps = this.coastComps(p);
     if (!comps.size) return null;
-    const st = this.stamp, sid = this.nextSid(), q = this.qFor(4 * 6000 + 1);   // at most 6000 tiles looked at, 4 new ones each
     let qh = 0, qt = 0, dst = -1, dstWater = -1;
-    q[qt++] = tile; st[tile] = sid;
+    if (this.zell) {
+      // plan 5, cells: the same search over the cells of tid (6000 tiles = 375 cells), looking at the
+      // tiles only in cells with a coast
+      const r = this.boatDst(tid, tile, comps);
+      dst = r; dstWater = r >= 0 ? this.bpWater : -1;
+      qh = 6000;   // skip the search by tiles below
+    }
+    const st = this.stamp, sid = this.zell ? 0 : this.nextSid(), q = this.zell ? null : this.qFor(4 * 6000 + 1);   // at most 6000 tiles looked at, 4 new ones each
+    if (!this.zell) { q[qt++] = tile; st[tile] = sid; }
     while (qh < qt && qh < 6000) {
       const t = q[qh++], x = t % W, y = (t - x) / W;
       for (let k = 0; k < 4; k++) {
@@ -8034,7 +8453,7 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
         const vd2 = (v.x - cx) * (v.x - cx) + (v.y - cy) * (v.y - cy);
         if (vd2 > out2) continue;
         if (levelRule) this.structHitBy(v, u.owner); else this.cityHit(v, type, vd2 <= in2);
-        if (v.active) (keep || (keep = new Set())).add(v.tile);
+        if (v.active) (keep || (keep = new Set())).add(this.zell ? this.cellAt(v.tile) : v.tile);   // plan 5: with cells its whole cell stays
       }
     }
     if (this.lang) this.langNukeHit(type, cx, cy, rout);   // second strike: arming silos of those hit fire at once
@@ -8049,7 +8468,7 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
           const q = ps[o];
           if (!before.has(o)) before.set(o, q.troops);
           q.troops = Math.max(0, q.troops - kill * q.troops / Math.max(1, q.tiles));
-          if (crater && (!keep || !keep.has(t))) this.relinquish(t);
+          if (crater && (!keep || !keep.has(this.zell ? this.cellAt(t) : t))) this.relinquish(t);
         }
         if (!clean && !this.fallout[t]) { this.fallout[t] = 1; this.falloutCount++; this.markDirty(t); this.dirtyFlag.set(t, 2); }
       }
@@ -8065,7 +8484,7 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     for (const v of this.units) {
       if (!v.active || v.type >= UT.SHELL) continue;
       const vd2 = (v.x - cx) * (v.x - cx) + (v.y - cy) * (v.y - cy);
-      if (keep && keep.has(v.tile) && v.type <= UT.CLOAK) continue;   // hit above, still standing
+      if (keep && keep.has(this.zell ? this.cellAt(v.tile) : v.tile) && v.type <= UT.CLOAK) continue;   // hit above, still standing
       if (type === UT.CLUSTER && v.type <= UT.CLOAK) continue;      // a cluster bomb leaves buildings standing
       if (vd2 <= out2) {
         if (v.type === UT.WARSHIP) this.fx.push({ k: 'shipboom', x: v.x, y: v.y, a: 0 });
@@ -10644,7 +11063,7 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
   // ---------- what does not go across, or goes another way ----------
   // the game: tile arrays have their own channel, lists of objects too, the rest is the worker's
   // own working memory
-  const SKIP_GAME = new Set(['taken', 'armed', 'map', 'sea', 'rng', 'owner', 'fallout', 'stamp', 'sid', 'q', 'dirty', 'dirtyN', 'dirtyFlag', 'edge',
+  const SKIP_GAME = new Set(['cOwner', 'cSt', 'cSid', 'fallCnt', 'bpSt', 'bpQ', 'bpSid', 'bpWater', 'taken', 'armed', 'map', 'sea', 'rng', 'owner', 'fallout', 'stamp', 'sid', 'q', 'dirty', 'dirtyN', 'dirtyFlag', 'edge',
     'players', 'units', 'attacks', 'rails', 'events', 'fx', 'pathLeg', 'pathNear', 'pathCache', 'pathQ', 'pathJob', 'nearQ', 'nearJob',
     'postHeap', 'postList', 'pocketQ', 'railHeap', 'thrustHeap', 'deferList', 'sg', 'cloakOk', 'opts', 'lv']);
   // a player: the border is sent for the person at this device only (the mirror works it out
@@ -10843,6 +11262,42 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
     e.def = lv.def.n; e.Q = q;
     return e;
   };
+  // Plan 5, step 1.6 (only with game.zell): the changed tiles (flag 2) of a cell whose land tiles all
+  // have one owner and no fallout leave the list (flag 0) and go as the cell with its owner instead.
+  Out.prototype.cellTiles = function (msg, xfer) {
+    const g = this.g, map = g.map, W = g.W, H = map.H, C = G.CELL, cw = Math.ceil(W / C), n = g.dirtyN, d = g.dirty, fl = g.dirtyFlag;
+    const own = g.owner, fo = g.fallout, land = map.land;
+    if (!this.cSeen || this.cSeen.length !== cw * Math.ceil(H / C)) { this.cSeen = new Uint32Array(cw * Math.ceil(H / C)); this.cStamp = 0; this.cList = new Int32Array(64); }
+    const seen = this.cSeen, st = ++this.cStamp;
+    let list = this.cList, nl = 0;
+    for (let i = 0; i < n; i++) {
+      const k = d[i];
+      if (fl.get(k) !== 2) continue;
+      const c = ((k / W | 0) / C | 0) * cw + ((k % W) / C | 0);
+      if (seen[c] === st) continue;
+      seen[c] = st;
+      if (nl === list.length) { const l2 = new Int32Array(nl * 2); l2.set(list); list = this.cList = l2; }
+      list[nl++] = c;
+    }
+    const cc = new Int32Array(nl), co = new Uint16Array(nl);
+    let m = 0;
+    for (let i = 0; i < nl; i++) {
+      const c = list[i], x0 = (c % cw) * C, y0 = ((c / cw) | 0) * C, x1 = Math.min(W, x0 + C), y1 = Math.min(H, y0 + C);
+      let o = -1, ok = true;
+      for (let y = y0; y < y1 && ok; y++) for (let x = x0; x < x1; x++) {
+        const t = y * W + x;
+        if (!land[t]) continue;
+        if (fo[t] || (o >= 0 && own[t] !== o)) { ok = false; break; }
+        o = own[t];
+      }
+      if (!ok || o < 0) continue;
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const t = y * W + x; if (fl.get(t) === 2) fl.set(t, 0); }
+      cc[m] = c; co[m] = o; m++;
+    }
+    if (!m) return;
+    msg.cells = { c: m < nl ? cc.slice(0, m) : cc, owner: m < nl ? co.slice(0, m) : co };
+    xfer.push(msg.cells.c.buffer, msg.cells.owner.buffer);
+  };
   // Everything that changed since the last call, as one message, and the buffers to hand over.
   Out.prototype.step = function () {
     const g = this.g, T = this.tables(), msg = { ticks: g.ticks }, xfer = [];
@@ -10859,6 +11314,9 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
       // covers) go as a list `r`. Fallout goes only when one of the tiles has some.
       // 27.11.2026: before, every marked tile went with both numbers, four times as many.
       const n = g.dirtyN, d = g.dirty, fl = g.dirtyFlag, own = g.owner, fo = g.fallout;
+      // plan 5, step 1.6: with cells (game.zell) a cell whose land all has one owner and no fallout goes as
+      // cell and owner (`c`, `co`); the page sets its land tiles itself. Only the rest goes tile by tile.
+      if (g.zell) this.cellTiles(msg, xfer);
       let nc = 0, nr = 0, anyF = false;
       for (let i = 0; i < n; i++) { const k = d[i], f = fl.get(k); if (f === 2) { nc++; if (fo[k]) anyF = true; } else if (f === 3) nr++; }
       const t = new Int32Array(nc), o = new Uint16Array(nc), f = anyF ? new Uint8Array(nc) : null, r = nr ? new Int32Array(nr) : null;
@@ -11041,6 +11499,15 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
         if (k + W < N) m.markDirty(k + W);
       }
       if (tl.r) { const r = tl.r; for (let i = 0; i < r.length; i++) m.markDirty(r[i]); }
+    }
+    // plan 5, step 1.6: whole cells, their land to the owner, the cell and the tiles round it to paint
+    if (msg.cells) {
+      const c = msg.cells.c, o = msg.cells.owner, own = m.owner, fo = m.fallout, land = m.map.land, W = m.W, H = m.H, C = G.CELL, cw = Math.ceil(W / C);
+      for (let i = 0; i < c.length; i++) {
+        const x0 = (c[i] % cw) * C, y0 = ((c[i] / cw) | 0) * C, x1 = Math.min(W, x0 + C), y1 = Math.min(H, y0 + C), v = o[i];
+        for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const t = y * W + x; if (land[t]) { own[t] = v; fo[t] = 0; } }
+        for (let y = Math.max(0, y0 - 1); y < Math.min(H, y1 + 1); y++) for (let x = Math.max(0, x0 - 1); x < Math.min(W, x1 + 1); x++) m.markDirty(y * W + x);
+      }
     }
     for (let i = m.players.length; i < msg.np; i++) this.player(i);
     if (msg.players) {
@@ -11414,6 +11881,7 @@ G.within = function (v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; };
   'use strict';
   const BSH = 5, BLK = 1 << BSH;          // blocks of 32 x 32 tiles, as View.flush
   const OWN = 0x1fff, DEF = 0x2000, FALL = 0x4000;
+  const CELL = G.CELL, CREACH = Math.ceil(CELL * 1.5);   // plan 5: a piece; how far its soft vote reaches, tiles
   const PALW = 1024;                      // palette: 1024 players per row, four rows per kind
 
   const VS_TILE = `#version 300 es
@@ -11424,6 +11892,62 @@ void main() { gl_Position = vec4(aPos, 0.0, 1.0); }`;
 in vec2 aPos;
 uniform vec2 uOrgF, uSize;
 void main() { gl_Position = vec4((aPos - uOrgF + 0.5) / uSize * 2.0 - 1.0, 0.0, 1.0); gl_PointSize = 1.0; }`;
+  // ---- soft pieces (14.12.2026, the switch «Stücke 4 x 4 (Test)», as versuch/zellen.html) ----
+  const SOFT_FN = `// What a tile shows: its owner, but while its piece is being taken (0.2 to 1 s, bits 9 to 15 of b
+// in tens of ms) the old owner on the
+// side away from the attacker, so the piece fills like a wave from where the attack came.
+int shownAt(ivec2 g) {
+  if (g.x < 0 || g.y < 0 || g.x >= uMap.x || g.y >= uMap.y) return -1;
+  uint w = ownAt(clamp(g - uOrg, ivec2(-1), uSz));
+  if ((w & 32768u) == 0u) return -1;                     // water
+  uint o = w & ${OWN}u;
+  uvec4 d = texelFetch(uBlk, g / ${CELL}, 0);
+  if (d.b >= 256u && d.a == o) {
+    float age = mod(uNow - float(d.g) + 65536.0, 65536.0);
+    float dur = float(d.b >> 9u) * 10.0;
+    if (age < dur) {
+      float an = float(d.b & 255u) / 256.0 * 6.2831853;
+      float dd = dot(vec2(g % ${CELL}) - ${((CELL - 1) / 2).toFixed(1)}, vec2(cos(an), sin(an))) / ${CELL}.0;
+      if ((-0.9 + age / dur * 1.8 - dd) * 2.2 + 0.5 < 0.5) return int(d.r);
+    }
+  }
+  return int(o);
+}
+float hs(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hs(i), hs(i + vec2(1, 0)), f.x), mix(hs(i + vec2(0, 1)), hs(i + vec2(1, 1)), f.x), f.y); }
+// The nine nearest pieces vote, weighted with a smooth kernel (each with its tile nearest to this one):
+// the steps of 4 tiles become a round border with steps of one tile, as when every tile is taken alone.
+int soft(ivec2 g) {
+  int c = shownAt(g);
+  if (c < 0) return -1;
+  vec2 f = (vec2(g) + 0.5) / ${CELL}.0 - 0.5, ci = floor(f + 0.5), t = f - ci + 0.5;
+  vec3 wx = vec3(0.5 * (1.0 - t.x) * (1.0 - t.x), 0.5 + t.x * (1.0 - t.x), 0.5 * t.x * t.x);
+  vec3 wy = vec3(0.5 * (1.0 - t.y) * (1.0 - t.y), 0.5 + t.y * (1.0 - t.y), 0.5 * t.y * t.y);
+  int uid[10]; float us[10]; int nu = 0; float tw = 0.0;
+  for (int k = 0; k < 10; k++) {
+    int id; float w;
+    if (k < 9) {
+      int kx = k % 3, ky = k / 3;
+      ivec2 bm = ivec2((ci + vec2(float(kx - 1), float(ky - 1))) * ${CELL}.0);
+      id = shownAt(clamp(g, bm, bm + ${CELL - 1})); w = wx[kx] * wy[ky];
+      if (id < 0) continue;
+      tw += w;
+    } else { id = c; w = max(0.0, 0.75 - tw); if (w <= 0.0) continue; }
+    int j = 0;
+    for (; j < nu; j++) if (uid[j] == id) break;
+    if (j == nu) { uid[nu] = id; us[nu] = 0.0; nu++; }
+    us[j] += w;
+  }
+  if (nu == 1) return uid[0];
+  int best = c; float bw = -9.0;
+  for (int j = 0; j < nu; j++) {
+    float sc = us[j] + (vn((vec2(g) + 0.5) / 6.0 + float(uid[j]) * 7.31) - 0.5) * 0.12;   // a gentle wiggle
+    if (sc > bw) { bw = sc; best = uid[j]; }
+  }
+  return best;
+}
+`;
   // the colour of one tile, as View.color
   const FS_TILE = `#version 300 es
 precision highp float; precision highp int;
@@ -11433,8 +11957,11 @@ uniform sampler2D uPal;
 uniform highp usampler2D uCell;
 uniform ivec2 uOrg, uMap, uCells;
 uniform int uFeat, uCS, uRows;
+uniform int uSoft;                 // the pieces of 4 x 4 tiles of the Langes Spiel drawn soft (SOFT_FN)
+uniform highp usampler2D uShown;   // ... what each tile shows then, worked out before (FS_SHOWN), + 1
 out vec4 outc;
 uint ownAt(ivec2 l) { return texelFetch(uOwn, l + 1, 0).r; }
+int shown(ivec2 l) { return int(texelFetch(uShown, l + 1, 0).r) - 1; }
 ivec3 pal(int kind, uint o) { int i = int(o); return ivec3(texelFetch(uPal, ivec2(i % ${PALW}, kind * uRows + i / ${PALW}), 0).rgb * 255.0 + 0.5); }
 float stepAt(int cx, int cy, uint o) {
   if (cx < 0 || cy < 0 || cx >= uCells.x || cy >= uCells.y) return 0.0;
@@ -11457,12 +11984,18 @@ ivec3 dense(uint o, ivec2 g, ivec3 c) {
 void main() {
   ivec2 l = ivec2(gl_FragCoord.xy), g = l + uOrg;
   uint w = ownAt(l), o = w & ${OWN}u;
+  if (uSoft == 1) { int s = shown(l); o = s < 0 ? 0u : uint(s); }
   vec4 bt = texelFetch(uBase, l, 0);
   ivec3 b = ivec3(bt.rgb * 255.0 + 0.5), c;
   if (o == 0u) {
     c = (w & ${FALL}u) == 0u ? b : (b * 120 + ivec3(104, 214, 78) * 136) >> 8;
   } else {
-    bool edge = (g.x > 0 && (ownAt(l + ivec2(-1, 0)) & ${OWN}u) != o) || (g.x < uMap.x - 1 && (ownAt(l + ivec2(1, 0)) & ${OWN}u) != o) ||
+    bool edge;
+    if (uSoft == 1) {
+      int s0 = int(o);
+      edge = (g.x > 0 && shown(l + ivec2(-1, 0)) != s0) || (g.x < uMap.x - 1 && shown(l + ivec2(1, 0)) != s0) ||
+        (g.y > 0 && shown(l + ivec2(0, -1)) != s0) || (g.y < uMap.y - 1 && shown(l + ivec2(0, 1)) != s0);
+    } else edge = (g.x > 0 && (ownAt(l + ivec2(-1, 0)) & ${OWN}u) != o) || (g.x < uMap.x - 1 && (ownAt(l + ivec2(1, 0)) & ${OWN}u) != o) ||
       (g.y > 0 && (ownAt(l + ivec2(0, -1)) & ${OWN}u) != o) || (g.y < uMap.y - 1 && (ownAt(l + ivec2(0, 1)) & ${OWN}u) != o);
     if (edge) c = pal((w & ${DEF}u) != 0u && ((g.x + g.y) & 1) == 1 ? 1 : 0, o);
     else if (uFeat == 1) {
@@ -11472,6 +12005,20 @@ void main() {
     } else c = dense(o, g, (b * 105 + pal(3, o) * 151) >> 8);
   }
   outc = vec4(vec3(c) / 255.0, 1.0);
+}`;
+  // The soft pieces, first pass: what each tile shows, into a texture of the chunk with its rim.
+  const FS_SHOWN = `#version 300 es
+precision highp float; precision highp int;
+uniform highp usampler2D uOwn;
+uniform highp usampler2D uBlk;     // per piece: previous owner, start (ms), direction | 256, new owner
+uniform float uNow;
+uniform ivec2 uOrg, uMap, uSz;     // uSz: the chunk's size in tiles
+out uvec4 outs;
+uint ownAt(ivec2 l) { return texelFetch(uOwn, l + 1, 0).r; }
+${SOFT_FN}
+void main() {
+  ivec2 l = ivec2(gl_FragCoord.xy) - 1;
+  outs = uvec4(uint(soft(l + uOrg) + 1), 0u, 0u, 1u);
 }`;
   // the colour picture on the screen
   const VS_MAP = `#version 300 es
@@ -11577,6 +12124,7 @@ void main() { outc = texture(uColor, vUV); }`;
     unpack(gl, 0, 0, 0);
     this.pal = tex(gl); this.palRows = 0; this.palN = 0;
     this.cell = tex(gl); this.cells = null; this.CW = 0; this.CH = 0; this.cellDirty = false;
+    this.blkT = tex(gl); this.soft = false;   // the soft pieces (setGame, softMark)
     this.lost = false;
     const self = this;
     canvas.addEventListener('webglcontextlost', function (e) { e.preventDefault(); self.lost = true; if (self.onLost) self.onLost(); }, false);
@@ -11587,6 +12135,7 @@ void main() { outc = texture(uColor, vUV); }`;
   // A new game on the map: every tile from the game, the palette, no shading yet.
   MapGL.prototype.setGame = function (g) {
     this.game = g;
+    this.softSetup(g);
     const map = this.map, N = map.N, w = this.word;
     if (g) for (let t = 0; t < N; t++) w[t] = this.wordOf(g, t);
     else w.fill(0);
@@ -11602,6 +12151,10 @@ void main() { outc = texture(uColor, vUV); }`;
     this.render();
   };
   MapGL.prototype.wordOf = function (g, t) {
+    const w = this.wordOf1(g, t);
+    return this.soft && this.map.land[t] ? w | 0x8000 : w;   // soft pieces: land in bit 15, the vote skips water
+  };
+  MapGL.prototype.wordOf1 = function (g, t) {
     const o = g.owner[t];
     if (!o) return g.fallout[t] ? FALL : 0;
     const p = g.players[o];
@@ -11641,6 +12194,103 @@ void main() { outc = texture(uColor, vUV); }`;
     this.up[(y >> BSH) * this.bw + (x >> BSH)] = 1;
     if (this.np * 2 + 2 > this.pts.length) { const e = new Float32Array(this.pts.length * 2); e.set(this.pts); this.pts = e; }
     this.pts[this.np * 2] = x; this.pts[this.np * 2 + 1] = y; this.np++;
+    if (this.soft) this.softMark(t, x, y);
+  };
+  // ---------- soft pieces (14.12.2026, Langes Spiel with the switch «Stücke 4 × 4 (Test)») ----------
+  // The attack takes pieces of 4 x 4 tiles (G.Game.zell). Drawn as they are, the borders are steps of
+  // 4 tiles and a piece flips at once. Here, as in versuch/zellen.html, only for the picture: the tile
+  // shader lets the nine nearest pieces vote (soft in FS_TILE), and a piece just taken fills from the
+  // attacker's side (shownAt) in the time the front took for the last piece next to it (Plan 5, 1.5:
+  // 0.2 to 1 s, SOFT_MIN, SOFT_MAX), so a slow front fills slowly and a fast one without lag. Kept per piece on the page alone: bo the owner it went to last,
+  // bd for the card (previous owner, start in ms, direction | 256 while it runs, new owner).
+  // A change reaches 6 tiles around it, so the tiles are coloured anew in squares of 8 x 8 (m8).
+  const SOFT_MS = 350, SOFT_MIN = 200, SOFT_MAX = 1000, SOFT_SAME = 80;
+  MapGL.prototype.softSetup = function (g) {
+    this.soft = !!(g && g.zell && G.VARIANT !== 'pixel');
+    if (!this.soft) { this.bo = this.bd = this.m8 = null; this.anim = null; return; }
+    const map = this.map, W = map.W, H = map.H, BW = this.BW4 = Math.ceil(W / CELL), BH = this.BH4 = Math.ceil(H / CELL), own = g.owner;
+    this.bo = new Uint16Array(BW * BH); this.bd = new Uint16Array(BW * BH * 4);
+    for (let by = 0; by < BH; by++) for (let bx = 0; bx < BW; bx++) {
+      let o = 0;
+      for (let k = 0; k < CELL * CELL && !o; k++) { const x = bx * CELL + k % CELL, y = by * CELL + ((k / CELL) | 0); if (x < W && y < H) o = own[y * W + x]; }
+      this.bo[by * BW + bx] = o;
+    }
+    this.mw = (W + 7) >> 3; this.mh = (H + 7) >> 3; this.m8 = new Uint8Array(this.mw * this.mh); this.any8 = false;
+    this.anim = []; this.band = new Uint8Array((BH + 7) >> 3);
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.blkT);
+    unpack(gl, 0, 0, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16UI, BW, BH, 0, gl.RGBA_INTEGER, gl.UNSIGNED_SHORT, this.bd);
+    // what each tile shows, per chunk with its rim (FS_SHOWN), made once
+    if (!this.sprog) this.sprog = program(gl, VS_TILE, FS_SHOWN);
+    for (const k of this.chunks) {
+      if (k.shown) continue;
+      k.shown = tex(gl);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16UI, k.w + 2, k.h + 2, 0, gl.RED_INTEGER, gl.UNSIGNED_SHORT, null);
+      k.sfbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, k.sfbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, k.shown, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('framebuffer');
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  };
+  // the squares of 8 x 8 that piece (bx, by) and its 6 tiles around reach
+  MapGL.prototype.softArea = function (bx, by) {
+    const x0 = Math.max(0, bx * CELL - CREACH) >> 3, x1 = Math.min(this.map.W - 1, bx * CELL + CELL - 1 + CREACH) >> 3;
+    const y0 = Math.max(0, by * CELL - CREACH) >> 3, y1 = Math.min(this.map.H - 1, by * CELL + CELL - 1 + CREACH) >> 3, m = this.m8, mw = this.mw;
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) m[y * mw + x] = 1;
+    this.any8 = true;
+  };
+  MapGL.prototype.softMark = function (t, x, y) {
+    const bx = (x / CELL) | 0, by = (y / CELL) | 0, BW = this.BW4, b = by * BW + bx, o = this.game.owner[t];
+    if (o !== this.bo[b] && this.map.land[t]) {
+      const now = performance.now(), st = Math.floor(now) & 0xffff, bo = this.bo, bd = this.bd;
+      // the attacker's side: the pieces around that already were the new owner's
+      let vx = 0, vy = 0, gap = 65536;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = bx + dx, ny = by + dy;
+        if ((!dx && !dy) || nx < 0 || ny < 0 || nx >= BW || ny >= this.BH4) continue;
+        const n = ny * BW + nx;
+        if (bo[n] === o && !(bd[n * 4 + 2] >= 256 && bd[n * 4 + 1] === st)) {
+          vx += dx; vy += dy;
+          // the front's tempo: since the attacker took the piece next to this one (0 = never seen taken);
+          // one taken in the same batch (under SOFT_SAME ms) gives its own wave's time instead
+          if (bd[n * 4 + 3] === o && bd[n * 4 + 1]) {
+            const g = (st - bd[n * 4 + 1] + 65536) & 0xffff;
+            gap = Math.min(gap, g >= SOFT_SAME ? g : (bd[n * 4 + 2] >> 9) * 10 || 65536);
+          }
+        }
+      }
+      const an = (vx || vy) ? Math.atan2(-vy, -vx) : 0;   // the wave runs away from the attacker
+      const dur = gap < 65536 ? Math.max(SOFT_MIN, Math.min(SOFT_MAX, gap)) : SOFT_MS;
+      bd[b * 4] = bo[b]; bd[b * 4 + 1] = st || 1; bd[b * 4 + 3] = o;
+      bd[b * 4 + 2] = ((Math.round(dur / 10)) << 9) | 256 | (Math.round((an / (2 * Math.PI) + 1) * 256) & 255);
+      bo[b] = o;
+      this.anim.push(b, now + dur + 30, st || 1);
+      this.band[by >> 3] = 1;
+    }
+    this.softArea(bx, by);
+  };
+  // every frame: the pieces still filling coloured anew, the finished ones once more and then still
+  MapGL.prototype.softFrame = function () {
+    const a = this.anim, now = performance.now(), BW = this.BW4;
+    let j = 0;
+    for (let i = 0; i < a.length; i += 3) {
+      const b = a[i], bx = b % BW, by = (b - bx) / BW;
+      this.softArea(bx, by);
+      if (now > a[i + 1]) { if (this.bd[b * 4 + 1] === a[i + 2]) { this.bd[b * 4 + 2] = 0; this.band[by >> 3] = 1; } }   // (unless taken again since)
+      else { a[j++] = b; a[j++] = a[i + 1]; a[j++] = a[i + 2]; }
+    }
+    a.length = j;
+    const gl = this.gl, bh = this.BH4;
+    gl.bindTexture(gl.TEXTURE_2D, this.blkT);
+    for (let k = 0; k < this.band.length; k++) {
+      if (!this.band[k]) continue;
+      this.band[k] = 0;
+      const y0 = k * 8, h = Math.min(8, bh - y0);
+      unpack(gl, 0, 0, 0);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y0, BW, h, gl.RGBA_INTEGER, gl.UNSIGNED_SHORT, this.bd.subarray(y0 * BW * 4, (y0 + h) * BW * 4));
+    }
   };
   // the density step of a cell for one owner (View.shadeScan): up to four owners per cell
   MapGL.prototype.shade = function (cell, o, st) {
@@ -11672,7 +12322,8 @@ void main() { outc = texture(uColor, vUV); }`;
   };
   // The changed blocks: their numbers to the card, their colours worked out anew.
   MapGL.prototype.render = function () {
-    if (this.lost || (!this.anyBlk && !this.np)) return;
+    if (this.lost || (!this.anyBlk && !this.np && !(this.soft && (this.any8 || this.anim.length)))) return;
+    if (this.soft) this.softFrame();
     const gl = this.gl, bw = this.bw, bh = this.bh, W = this.map.W, H = this.map.H;
     if (this.game && this.game.players.length > this.palN) this.palette();
     if (this.cellDirty) {
@@ -11704,6 +12355,22 @@ void main() { outc = texture(uColor, vUV); }`;
     unpack(gl, 0, 0, 0);
     const runs = this.anyBlk ? runsOf(this.blk) : [];
     this.anyBlk = false;
+    if (this.soft) {
+      // the squares of 8 x 8 of the soft pieces, in runs as the blocks; single tiles are in them
+      if (this.any8) {
+        const m = this.m8, mw = this.mw, mh = this.mh;
+        for (let y = 0; y < mh; y++) for (let x = 0; x < mw; x++) {
+          if (!m[y * mw + x]) continue;
+          let e = x;
+          while (e + 1 < mw && m[y * mw + e + 1]) e++;
+          for (let i = x; i <= e; i++) m[y * mw + i] = 0;
+          runs.push(x * 8, y * 8, Math.min(W, (e + 1) * 8), Math.min(H, (y + 1) * 8));
+          x = e;
+        }
+        this.any8 = false;
+      }
+      this.np = 0;
+    }
     gl.bindVertexArray(this.vao);
     gl.disable(gl.BLEND);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.rects);
@@ -11714,15 +12381,43 @@ void main() { outc = texture(uColor, vUV); }`;
       gl.uniform2i(P.u.uMap, W, H); gl.uniform2i(P.u.uCells, this.CW, this.CH);
       gl.uniform1i(P.u.uFeat, this.map.feat ? 1 : 0); gl.uniform1i(P.u.uCS, G.POST.cell); gl.uniform1i(P.u.uRows, this.palRows);
       gl.uniform1i(P.u.uOwn, 0); gl.uniform1i(P.u.uBase, 1); gl.uniform1i(P.u.uPal, 2); gl.uniform1i(P.u.uCell, 3);
+      gl.uniform1i(P.u.uSoft, this.soft ? 1 : 0); gl.uniform1i(P.u.uShown, 5);
     };
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.pal);
     gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, this.cell);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, this.blkT);
     const one = this.chunks.length === 1;
     for (const k of this.chunks) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, k.fbo);
       gl.viewport(0, 0, k.w, k.h);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, k.own);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, k.base);
+      // soft pieces: first what each tile of the blocks shows, one tile wider all round (a border looks at its neighbours)
+      if (this.soft && runs.length) {
+        const S = this.sprog, fw = k.w + 2, fh = k.h + 2;
+        let m = 0, e = this.rectData;
+        for (let i = 0; i < runs.length; i += 4) {
+          const x0 = Math.max(runs[i] - 1, k.x0 - 1), y0 = Math.max(runs[i + 1] - 1, k.y0 - 1), x1 = Math.min(runs[i + 2] + 1, k.x0 + k.w + 1), y1 = Math.min(runs[i + 3] + 1, k.y0 + k.h + 1);
+          if (x1 <= x0 || y1 <= y0) continue;
+          if ((m + 1) * 12 > e.length) { const f = new Float32Array(e.length * 2); f.set(e); e = this.rectData = f; }
+          const ax = (x0 - k.x0 + 1) / fw * 2 - 1, bx = (x1 - k.x0 + 1) / fw * 2 - 1, ay = (y0 - k.y0 + 1) / fh * 2 - 1, by = (y1 - k.y0 + 1) / fh * 2 - 1, o = m * 12;
+          e[o] = ax; e[o + 1] = ay; e[o + 2] = bx; e[o + 3] = ay; e[o + 4] = ax; e[o + 5] = by;
+          e[o + 6] = ax; e[o + 7] = by; e[o + 8] = bx; e[o + 9] = ay; e[o + 10] = bx; e[o + 11] = by;
+          m++;
+        }
+        if (m) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, k.sfbo);
+          gl.viewport(0, 0, fw, fh);
+          gl.useProgram(S.p);
+          gl.uniform1i(S.u.uOwn, 0); gl.uniform1i(S.u.uBlk, 4); gl.uniform1f(S.u.uNow, performance.now() % 65536);
+          gl.uniform2i(S.u.uOrg, k.x0, k.y0); gl.uniform2i(S.u.uMap, W, H); gl.uniform2i(S.u.uSz, k.w, k.h);
+          gl.bufferData(gl.ARRAY_BUFFER, e.subarray(0, m * 12), gl.STREAM_DRAW);
+          gl.drawArrays(gl.TRIANGLES, 0, m * 6);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, k.fbo);
+          gl.viewport(0, 0, k.w, k.h);
+        }
+        gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, k.shown);
+      }
       // whole blocks
       let n = 0, d = this.rectData;
       for (let i = 0; i < runs.length; i += 4) {
@@ -11813,10 +12508,10 @@ void main() { outc = texture(uColor, vUV); }`;
     const gl = this.gl;
     // (13.12.2026, from PR #45: the canvas's listener for a lost context holds this map to the end; its
     // numbers for every tile, 31 MB on the Earth, were kept with it, and a lost context still called the View)
-    this.word = null; this.cells = null; this.game = null; this.onLost = null;
+    this.word = null; this.cells = null; this.game = null; this.onLost = null; this.bo = this.bd = this.m8 = null;
     if (this.lost) return;
-    for (const k of this.chunks) { gl.deleteTexture(k.own); gl.deleteTexture(k.base); gl.deleteTexture(k.color); gl.deleteFramebuffer(k.fbo); }
-    gl.deleteTexture(this.pal); gl.deleteTexture(this.cell);
+    for (const k of this.chunks) { gl.deleteTexture(k.own); gl.deleteTexture(k.base); gl.deleteTexture(k.color); gl.deleteFramebuffer(k.fbo); if (k.shown) { gl.deleteTexture(k.shown); gl.deleteFramebuffer(k.sfbo); } }
+    gl.deleteTexture(this.pal); gl.deleteTexture(this.cell); gl.deleteTexture(this.blkT);
     this.chunks = [];
   };
   // ?gl=0: never, ?gl=1: even in software (the tests on a machine without a graphics card)
@@ -18930,7 +19625,7 @@ void main() {
   let toastTimer = 0, endShown = false, botsTouched = false;
   let mp = null, turnLeft = 0, aim = null, joinCode = '', lobbyNote = '', goldTimer = 0;
   const chips = new Map(), asks = new Map();
-  const cfg = { name: 'Spieler', color: 0, map: 'erde', diff: 1, bots: -1, nations: true, instant: false, gold: false, troops: false, tech: false, tap: false, music: true, sfx: true, mode: 'klassisch', thrust: 0, botsV3: true, pfeile: true, kampf: 'grenzland', econ: 'vorkommen', fill: true, fillV: 2, fog: true, bahn: true, hafen: true, keys: {}, vol: { all: 100, music: 100, sfx: 100 }, ui: 100, wheelInv: false };
+  const cfg = { name: 'Spieler', color: 0, map: 'erde', diff: 1, bots: -1, nations: true, instant: false, gold: false, troops: false, tech: false, zellen: false, tap: false, music: true, sfx: true, mode: 'klassisch', thrust: 0, botsV3: true, pfeile: true, kampf: 'grenzland', econ: 'vorkommen', fill: true, fillV: 2, fog: true, bahn: true, hafen: true, keys: {}, vol: { all: 100, music: 100, sfx: 100 }, ui: 100, wheelInv: false };
   // Two ways of fighting to compare (doku/kampfsysteme.md), and a few switches for both.
   const KAMPF = [['grenzland', 'Grenzland', 'Netz als passive Verteidigung: wo mehr Truppen stehen, geht ein Angriff langsamer, dort fallen aber auch mehr (dunkleres Land). Kessel halten 30 s. Keil und Abschnitt verlieren mit der Tiefe Schwung; Aufmarsch, Erholung und Schiene geben mehr.'],
     ['grenzen', 'Feste Grenzen', 'Kein Netz, deine Truppen stehen gleichmässig. Kein Schwung. Dazu der Richtungsangriff. Kessel fallen sofort.']];
@@ -18991,6 +19686,8 @@ void main() {
     } catch (e) { /* storage may be unavailable */ }
     // ?karte=welt in the address picks the map (the tests use it to stay off the big one)
     try { const k = new URLSearchParams(location.search).get('karte'); if (k) cfg.map = k; } catch (e) { /* no address to read */ }
+    // plan 5: ?zellen=1 (or 0) sets the switch «Stücke 4×4», so browser tests need no click
+    try { const z = new URLSearchParams(location.search).get('zellen'); if (z !== null) cfg.zellen = z === '1'; } catch (e) { /* no address to read */ }
     if (EARTH_TO && cfg.map === EARTH_TO) cfg.map = EARTH_TO + '-leicht';   // (the Earth chosen before, on a phone: the light one)
     if (!MAPS.some(function (m) { return m.id === cfg.map; })) cfg.map = MAPS[0].id;
     G.Audio.on.music = cfg.music; G.Audio.on.sfx = cfg.sfx;
@@ -19217,7 +19914,7 @@ void main() {
       }).join('') + '</div></div>';
       h += '<div class="field"><label for="fBots">Bots <b id="fBotsVal">' + Math.max(0, cfg.bots) + '</b></label><input id="fBots" type="range" min="0" max="600" step="10" value="' + Math.max(0, cfg.bots) + '"></div>';
       h += '<div class="field"><div class="lab">Optionen</div><div class="checks">' + check('fNations', 'Nationen', cfg.nations) +
-        check('fInstant', 'Sofort bauen', cfg.instant) + check('fGold', 'Unendlich Gold', cfg.gold) + check('fTroops', 'Unendlich Truppen', cfg.troops) + check('fTech', 'Alle Forschung', cfg.tech) + (PIX ? check('fFog', 'Nebel', cfg.fog !== false) : '') + '</div></div>';
+        check('fInstant', 'Sofort bauen', cfg.instant) + check('fGold', 'Unendlich Gold', cfg.gold) + check('fTroops', 'Unendlich Truppen', cfg.troops) + check('fTech', 'Alle Forschung', cfg.tech) + (PIX ? check('fFog', 'Nebel', cfg.fog !== false) : '') + (RES ? '' : check('fZellen', 'Stücke 4×4 (Test, Langes Spiel)', cfg.zellen)) + '</div></div>';
       // three ways to play, as rows: the free game (with the settings above), the levels, a room for friends
       const lv = G.Feldzug ? G.Feldzug.summary() : null;
       const mapName = (function () { const m = MAPS.find(function (x) { return x.id === cfg.map; }); return m ? m.name : MAPS[0].name; })();
@@ -19299,7 +19996,7 @@ void main() {
     cfg.name = ($('fName').value || '').trim() || 'Spieler';
     if ($('fNations')) {
       cfg.nations = $('fNations').checked; cfg.instant = $('fInstant').checked;
-      cfg.gold = $('fGold').checked; cfg.troops = $('fTroops').checked; cfg.tech = $('fTech').checked;
+      cfg.gold = $('fGold').checked; cfg.troops = $('fTroops').checked; cfg.tech = $('fTech').checked; if ($('fZellen')) cfg.zellen = $('fZellen').checked;
       cfg.bots = +$('fBots').value;
       if ($('fFog')) cfg.fog = $('fFog').checked;   // 15.12.2026 (plan 2, step 3): option «Nebel», pixel version only
     }
@@ -19531,7 +20228,7 @@ void main() {
       ladeSet(1, 0); lade.t0 = performance.now();   // (the 5 s count from here: the map itself is not the workers')
       begin(map, {
         seed: (Math.random() * 2e9) | 0, difficulty: cfg.diff, bots: cfg.bots, nations: cfg.nations, arsenal: cfg.mode === 'arsenal', lang: isLang(), res: RES, markt: isMarkt(), kampf: playOpts(cfg).kampf, pfeile: playOpts(cfg).pfeile, bahn: playOpts(cfg).bahn, hafen: playOpts(cfg).hafen,
-        instantBuild: cfg.instant, infiniteGold: cfg.gold, infiniteTroops: cfg.troops, allTech: !!cfg.tech, pixel: PIX, fog: !PIX || cfg.fog !== false
+        instantBuild: cfg.instant, infiniteGold: cfg.gold, infiniteTroops: cfg.troops, allTech: !!cfg.tech, zellen: !!cfg.zellen && isLang(), pixel: PIX, fog: !PIX || cfg.fog !== false
       }, { name: cfg.name, color: COLORS[cfg.color] });
     }).catch(function (e) {
       ladeClose(); toast(e.message);
@@ -22981,7 +23678,7 @@ void main() {
     G.Feldzug.freshTips();
     mark(n);
     u.begin(mapOf(n), {
-      seed: 2000 + n, level: n, difficulty: 1, bots: 0, nations: false, arsenal: !!L.arsenal, lang: !!L.lang, pixel: G.VARIANT === 'pixel', markt: !!L.markt,
+      seed: 2000 + n, level: n, difficulty: 1, bots: 0, nations: false, arsenal: !!L.arsenal, lang: !!L.lang, zellen: !!L.zellen, pixel: G.VARIANT === 'pixel', markt: !!L.markt,
       kampf: c.kampf === 'grenzen' ? 'grenzen' : 'grenzland', pfeile: c.pfeile !== false
     }, { name: c.name, color: u.COLORS[c.color] });
   }
